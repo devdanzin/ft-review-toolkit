@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **`tree_sitter_utils.extract_functions`: descend into `#ifndef`/`#ifdef`/`#if` preprocessor guards** (synced from cext-review-toolkit). A header-only C extension whose entire body sits inside an `#ifndef FOO_H … #endif` include guard parsed as a single `preproc_ifdef` node and yielded zero functions, blinding the FT scanners' function-body analysis on such extensions. Now flattens recursively through `preproc_ifdef`/`preproc_if`/`preproc_elif`/`preproc_else`. Surfaced by an aio-libs/multidict review (100% of logic in `_multilib/*.h`).
+
 ## [0.3.0] - 2026-04-18
 
 ### Added

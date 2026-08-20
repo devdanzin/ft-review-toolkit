@@ -183,6 +183,123 @@ def _check_borrowed_ref_unprotected(func: dict, source_bytes: bytes) -> list[dic
     return findings
 
 
+def _blank_comments_and_strings(text: str) -> str:
+    """Replace comment and string-literal contents with spaces, preserving newlines.
+
+    A region finder that skips findings must not be fooled by a mention of the
+    macros in a comment: a `/* TODO: wrap this in Py_BEGIN_CRITICAL_SECTION */`
+    sitting next to an unprotected walk would otherwise silence the very case it
+    documents. Line and column positions are preserved so callers can still count
+    newlines in the result.
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        two = text[i : i + 2]
+        if two == "/*":
+            j = text.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            out.append("".join(ch if ch == "\n" else " " for ch in text[i:j]))
+            i = j
+        elif two == "//":
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+            out.append(" " * (j - i))
+            i = j
+        elif c in "\"'":
+            quote, j = c, i + 1
+            while j < n and text[j] != quote:
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append("".join(ch if ch == "\n" else " " for ch in text[i:j]))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _find_critical_section_lines(func: dict) -> list[tuple[int, int]]:
+    """Find 1-indexed line ranges spanned by Py_BEGIN/END_CRITICAL_SECTION pairs.
+
+    Line ranges rather than byte offsets: the function body is a decoded str, so
+    its indices stop being byte offsets as soon as the file has non-ASCII bytes.
+    """
+    body_text = _blank_comments_and_strings(func["body"])
+    # func["body"] drops the opening brace but starts on the brace's line.
+    base_line = func["body_node"].start_point[0] + 1
+
+    regions: list[tuple[int, int]] = []
+    stack: list[re.Match[str]] = []
+    tokens = re.finditer(r"\bPy_(?P<kind>BEGIN|END)_CRITICAL_SECTION\w*", body_text)
+
+    for token in tokens:
+        if token.group("kind") == "BEGIN":
+            stack.append(token)
+        elif stack:
+            begin = stack.pop()
+            regions.append(
+                (
+                    base_line + body_text.count("\n", 0, begin.start()),
+                    base_line + body_text.count("\n", 0, token.start()),
+                )
+            )
+
+    return regions
+
+
+def _check_critical_section_required(func: dict, source_bytes: bytes) -> list[dict]:
+    """Check for APIs that need a critical section, called outside of one.
+
+    PyDict_Next() is the documented case: it does not lock the dictionary and
+    has no thread-safe replacement, so increfing the borrowed key or value is
+    not enough — the whole walk has to sit inside a critical section.
+    """
+    findings: list[dict] = []
+    data = _load_thread_safe_apis()
+    cs_apis = data.get("critical_section_apis", {})
+    if not cs_apis:
+        return findings
+
+    body_node = func["body_node"]
+    calls = find_calls_in_scope(body_node, source_bytes, set(cs_apis))
+    if not calls:
+        return findings
+
+    regions = _find_critical_section_lines(func)
+
+    for call in calls:
+        line = call["start_line"]
+        if any(start <= line <= end for start, end in regions):
+            continue
+
+        api_name = call["function_name"]
+        info = cs_apis[api_name]
+        protection = info.get("protection", "Py_BEGIN_CRITICAL_SECTION")
+        findings.append(
+            {
+                "type": "critical_section_required",
+                "function": func["name"],
+                "line": line,
+                "classification": "UNSAFE",
+                "severity": "HIGH",
+                "confidence": "medium",
+                "detail": (
+                    f"{api_name}() in '{func['name']}' is not inside a critical "
+                    f"section — it {info['reason']}. Wrap the whole walk in "
+                    f"{protection}(...) / {protection.replace('BEGIN', 'END')}(); "
+                    f"increfing the borrowed result does not make the iteration "
+                    f"safe. See {info['reference']}."
+                ),
+                "api_call": api_name,
+                "protection": protection,
+            }
+        )
+
+    return findings
+
+
 def _check_container_mutation_unprotected(
     func: dict, source_bytes: bytes, global_vars: set[str]
 ) -> list[dict]:
@@ -309,6 +426,7 @@ def _analyze_file(filepath: Path, source_bytes: bytes) -> list[dict]:
     for func in functions:
         findings.extend(_check_api_in_gil_released(func, source_bytes))
         findings.extend(_check_borrowed_ref_unprotected(func, source_bytes))
+        findings.extend(_check_critical_section_required(func, source_bytes))
         findings.extend(
             _check_container_mutation_unprotected(func, source_bytes, global_vars)
         )

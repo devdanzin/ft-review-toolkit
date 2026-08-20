@@ -81,6 +81,14 @@
     "PyCell_GET": {"safe_replacement": null, "min_version": null}
   },
 
+  "critical_section_apis": {
+    "PyDict_Next": {
+      "protection": "Py_BEGIN_CRITICAL_SECTION",
+      "reason": "does not lock the dictionary and returns borrowed key/value references, so a concurrent mutation can resize the dict and invalidate the iteration position",
+      "reference": "https://docs.python.org/3/howto/free-threading-extensions.html#pydict-next"
+    }
+  },
+
   "deprecated_thread_apis": {
     "PyErr_Fetch": {"replacement": "PyErr_GetRaisedException", "reason": "Not thread-safe under free-threading"},
     "PyErr_Restore": {"replacement": "PyErr_SetRaisedException", "reason": "Not thread-safe under free-threading"},

@@ -230,21 +230,19 @@ def _find_critical_section_lines(func: dict) -> list[tuple[int, int]]:
     # func["body"] drops the opening brace but starts on the brace's line.
     base_line = func["body_node"].start_point[0] + 1
 
-    regions = []
-    begins = list(re.finditer(r"\bPy_BEGIN_CRITICAL_SECTION\w*", body_text))
-    ends = list(re.finditer(r"\bPy_END_CRITICAL_SECTION\w*", body_text))
+    regions: list[tuple[int, int]] = []
+    stack: list[re.Match[str]] = []
+    tokens = re.finditer(r"\bPy_(?P<kind>BEGIN|END)_CRITICAL_SECTION\w*", body_text)
 
-    for b in begins:
-        matching_end = None
-        for e in ends:
-            if e.start() > b.end():
-                matching_end = e
-                break
-        if matching_end:
+    for token in tokens:
+        if token.group("kind") == "BEGIN":
+            stack.append(token)
+        elif stack:
+            begin = stack.pop()
             regions.append(
                 (
-                    base_line + body_text.count("\n", 0, b.start()),
-                    base_line + body_text.count("\n", 0, matching_end.start()),
+                    base_line + body_text.count("\n", 0, begin.start()),
+                    base_line + body_text.count("\n", 0, token.start()),
                 )
             )
 
@@ -258,7 +256,7 @@ def _check_critical_section_required(func: dict, source_bytes: bytes) -> list[di
     has no thread-safe replacement, so increfing the borrowed key or value is
     not enough — the whole walk has to sit inside a critical section.
     """
-    findings = []
+    findings: list[dict] = []
     data = _load_thread_safe_apis()
     cs_apis = data.get("critical_section_apis", {})
     if not cs_apis:

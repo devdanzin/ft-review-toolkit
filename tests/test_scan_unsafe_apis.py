@@ -1,7 +1,8 @@
 """Tests for scan_unsafe_apis.py — thread-unsafe API detection."""
 
 import unittest
-from helpers import import_script, TempExtension
+
+from helpers import TempExtension, import_script
 
 ua = import_script("scan_unsafe_apis")
 
@@ -172,6 +173,43 @@ walk_dict_locked(PyObject *self, PyObject *dict)
 }
 """
 
+DICT_ITERATION_COMMENT_ONLY = """\
+#include <Python.h>
+
+static PyObject *
+walk_dict_todo(PyObject *self, PyObject *dict)
+{
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    /* TODO: wrap this in Py_BEGIN_CRITICAL_SECTION / Py_END_CRITICAL_SECTION */
+    while (PyDict_Next(dict, &pos, &key, &value)) {
+        Py_INCREF(value);
+        Py_DECREF(value);
+    }
+    Py_RETURN_NONE;
+}
+"""
+
+DICT_ITERATION_NESTED_PROTECTED = """\
+#include <Python.h>
+
+static PyObject *
+walk_dict_nested(PyObject *self, PyObject *outer, PyObject *inner)
+{
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    Py_BEGIN_CRITICAL_SECTION(outer);
+    Py_BEGIN_CRITICAL_SECTION(inner);
+    Py_END_CRITICAL_SECTION();
+    while (PyDict_Next(outer, &pos, &key, &value)) {
+        Py_INCREF(value);
+        Py_DECREF(value);
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_RETURN_NONE;
+}
+"""
+
 
 class TestScanUnsafeApis(unittest.TestCase):
     """Test thread-unsafe API detection."""
@@ -265,7 +303,8 @@ class TestScanUnsafeApis(unittest.TestCase):
         with TempExtension({"walk.c": DICT_ITERATION_UNPROTECTED}) as root:
             result = ua.analyze(str(root))
             cs = [
-                f for f in result["findings"]
+                f
+                for f in result["findings"]
                 if f["type"] == "critical_section_required"
             ]
             self.assertEqual(len(cs), 1)
@@ -278,7 +317,8 @@ class TestScanUnsafeApis(unittest.TestCase):
         with TempExtension({"incref.c": DICT_ITERATION_INCREF_ONLY}) as root:
             result = ua.analyze(str(root))
             cs = [
-                f for f in result["findings"]
+                f
+                for f in result["findings"]
                 if f["type"] == "critical_section_required"
             ]
             self.assertEqual(len(cs), 1)
@@ -288,7 +328,30 @@ class TestScanUnsafeApis(unittest.TestCase):
         with TempExtension({"locked.c": DICT_ITERATION_PROTECTED}) as root:
             result = ua.analyze(str(root))
             cs = [
-                f for f in result["findings"]
+                f
+                for f in result["findings"]
+                if f["type"] == "critical_section_required"
+            ]
+            self.assertEqual(len(cs), 0)
+
+    def test_critical_section_name_in_comment_is_not_protection(self):
+        """A comment documenting the missing lock must not silence the finding."""
+        with TempExtension({"comment.c": DICT_ITERATION_COMMENT_ONLY}) as root:
+            result = ua.analyze(str(root))
+            cs = [
+                f
+                for f in result["findings"]
+                if f["type"] == "critical_section_required"
+            ]
+            self.assertEqual(len(cs), 1)
+
+    def test_nested_critical_section_keeps_outer_region_open(self):
+        """Closing an inner region must not truncate the outer region."""
+        with TempExtension({"nested.c": DICT_ITERATION_NESTED_PROTECTED}) as root:
+            result = ua.analyze(str(root))
+            cs = [
+                f
+                for f in result["findings"]
                 if f["type"] == "critical_section_required"
             ]
             self.assertEqual(len(cs), 0)
